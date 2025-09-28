@@ -1,0 +1,228 @@
+import sys, math, time, collections
+import numpy as np
+import cv2
+import mediapipe as mp
+import pygame
+
+# ---------- Config ----------
+WIN_W, WIN_H = 960, 720
+PIVOT = (WIN_W // 2, 120)  # punto fijo del péndulo en pantalla
+L_PIX = 300  # longitud del péndulo en pixeles
+G = 9.81  # gravedad (m/s^2)
+PIX_PER_M = 30  # conversión píxeles ~ metros (ajusta)
+g_eff = G * (L_PIX / PIX_PER_M)  # gravedad efectiva en pix
+DAMP = 0.02  # amortiguamiento
+DT = 1 / 60  # paso fijo (60 Hz)
+PINCH_CLOSE = 0.18  # umbral cerrar (normalizado)
+PINCH_OPEN = 0.28  # umbral abrir  (normalizado)
+VEL_BUF = 6  # frames para estimar velocidad al soltar
+
+
+# ---------- Utils ----------
+def clamp(x, a, b): return max(a, min(b, x))
+
+
+def vec_len(v): return math.hypot(v[0], v[1])
+
+
+def to_pygame_coords(x, y): return int(x), int(y)
+
+
+def pinch_metric(hand_landmarks, img_w, img_h):
+    lm = hand_landmarks
+
+    def pt(i):
+        # Aplicar flip horizontal CONSISTENTE
+        return np.array([(1 - lm[i].x) * img_w, lm[i].y * img_h], dtype=np.float32)
+
+    thumb_tip = pt(4);
+    index_tip = pt(8);
+    wrist = pt(0);
+    middle_mcp = pt(9)
+    ref = np.linalg.norm(middle_mcp - wrist) + 1e-6
+    d = np.linalg.norm(thumb_tip - index_tip)
+    return d / ref
+
+
+def angle_from_points(pivot, bob):
+    u = (bob[0] - pivot[0], bob[1] - pivot[1])
+    return math.atan2(u[1], u[0]) - math.pi / 2
+
+
+def bob_from_angle(pivot, theta, L):
+    return (pivot[0] + L * math.sin(theta),
+            pivot[1] + L * math.cos(theta))
+
+
+# ---------- Inicialización ----------
+pygame.init()
+screen = pygame.display.set_mode((WIN_W, WIN_H))
+pygame.display.set_caption("Péndulo interactivo (MediaPipe + OpenCV + Pygame)")
+clock = pygame.time.Clock()
+font = pygame.font.SysFont(None, 22)
+
+cap = cv2.VideoCapture(0, cv2.CAP_DSHOW) if hasattr(cv2, "CAP_DSHOW") else cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+if not cap.isOpened():
+    print("No se pudo abrir la webcam.")
+    sys.exit(1)
+
+mp_hands = mp.solutions.hands
+hands = mp_hands.Hands(max_num_hands=1, model_complexity=0,
+                       min_detection_confidence=0.6, min_tracking_confidence=0.6)
+
+# Estado del péndulo
+theta = math.radians(20.0)
+omega = 0.0
+dragging = False
+pinch_state = "open"
+
+# buffers
+pos_hist = collections.deque(maxlen=VEL_BUF)
+time_hist = collections.deque(maxlen=VEL_BUF)
+
+# ---------- Loop principal ----------
+running = True
+acc = 0.0
+prev_t = time.perf_counter()
+
+while running:
+    now = time.perf_counter()
+    acc += now - prev_t
+    prev_t = now
+
+    # Eventos
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT: running = False
+        if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            running = False
+
+    # Leer frame
+    ok, frame_bgr = cap.read()
+    if not ok:
+        print("Frame de cámara no disponible.")
+        break
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    h_img, w_img = frame_rgb.shape[:2]
+
+    # Calcular factores de escala/centrado
+    sx = WIN_W / w_img
+    sy = WIN_H / h_img
+    s = min(sx, sy)
+    cx = (WIN_W - w_img * s) * 0.5
+    cy = (WIN_H - h_img * s) * 0.5
+
+    # MediaPipe - Aplicar flip horizontal CONSISTENTE
+    result = hands.process(frame_rgb)
+    hand_point, pinch_val = None, None
+
+    if result.multi_hand_landmarks:
+        lm = result.multi_hand_landmarks[0].landmark
+
+
+        # Función auxiliar para aplicar flip consistente
+        def get_flipped_point(landmark_idx):
+            x = (1 - lm[landmark_idx].x) * w_img  # Flip horizontal
+            y = lm[landmark_idx].y * h_img
+            return np.array([x, y])
+
+
+        thumb = get_flipped_point(4)
+        index = get_flipped_point(8)
+        pinch_center = 0.5 * (thumb + index)
+
+        hand_point = (cx + pinch_center[0] * s, cy + pinch_center[1] * s)
+
+        # Pasar los landmarks ORIGINALES a pinch_metric (ella aplicará el flip internamente)
+        pinch_val = pinch_metric(lm, w_img, h_img)
+
+        if pinch_val is not None:
+            if pinch_state == "open" and pinch_val < PINCH_CLOSE:
+                pinch_state = "closed"
+            elif pinch_state == "closed" and pinch_val > PINCH_OPEN:
+                pinch_state = "open"
+
+    # Control - CORREGIDO: aplicar flip adicional para la interacción física
+    bob = bob_from_angle(PIVOT, theta, L_PIX)
+    if hand_point is not None:
+        dist_to_bob = vec_len((hand_point[0] - bob[0], hand_point[1] - bob[1]))
+        near_bob = dist_to_bob < 80
+        if pinch_state == "closed" and (dragging or near_bob):
+            dragging = True
+
+            # Aplicar flip horizontal adicional específico para la interacción
+            flipped_hand_x = WIN_W - hand_point[0]  # Flip horizontal de la coordenada X
+
+            # Usar la coordenada X flipada para el cálculo del ángulo
+            u = np.array([flipped_hand_x - PIVOT[0], hand_point[1] - PIVOT[1]], dtype=np.float32)
+            norm = np.linalg.norm(u)
+            if norm > 1e-6:
+                u = (u / norm) * L_PIX
+                bob = (PIVOT[0] + u[0], PIVOT[1] + u[1])
+                theta = angle_from_points(PIVOT, bob)
+                omega = 0.0
+        else:
+            if dragging and pinch_state == "open":
+                if len(pos_hist) >= 4:
+                    v_tan_list = []
+                    for i in range(1, len(pos_hist)):
+                        p0, p1 = np.array(pos_hist[i - 1]), np.array(pos_hist[i])
+                        dt_i = max(1e-4, time_hist[i] - time_hist[i - 1])
+                        v_i = (p1 - p0) / dt_i
+                        r = np.array([bob[0] - PIVOT[0], bob[1] - PIVOT[1]])
+                        r_norm = np.linalg.norm(r) + 1e-6
+                        t_hat = np.array([-r[1], r[0]]) / r_norm
+                        v_tan_list.append(float(np.dot(v_i, t_hat)))
+                    v_tan = float(np.median(v_tan_list))
+                    omega = clamp(v_tan / L_PIX, -10.0, 10.0)
+                dragging = False
+
+    # Guarda historial
+    bob = bob_from_angle(PIVOT, theta, L_PIX)
+    pos_hist.append(bob)
+    time_hist.append(time.perf_counter())
+
+    # Física
+    while acc >= DT and not dragging:
+        alpha = -(g_eff / L_PIX) * math.sin(theta) - DAMP * omega
+        omega += DT * alpha
+        theta += DT * omega
+        acc -= DT
+
+    # ---------- Render ----------
+    screen.fill((15, 17, 26))
+
+    # Dibujar feed de cámara al fondo (con flip para coincidir con las coordenadas de la mano)
+    frame_vis = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    frame_vis = cv2.flip(frame_vis, 1)  # Flip horizontal para coincidir
+    surf = pygame.image.frombuffer(frame_vis.tobytes(), (w_img, h_img), "RGB")
+    surf = pygame.transform.smoothscale(surf, (int(w_img * s), int(h_img * s)))
+    screen.blit(surf, (cx, cy))
+
+    # Dibuja péndulo
+    bob = bob_from_angle(PIVOT, theta, L_PIX)
+    pygame.draw.circle(screen, (220, 220, 220), to_pygame_coords(*PIVOT), 6)
+    pygame.draw.line(screen, (200, 200, 200), to_pygame_coords(*PIVOT), to_pygame_coords(*bob), 4)
+    pygame.draw.circle(screen, (120, 180, 255) if dragging else (255, 160, 120), to_pygame_coords(*bob), 18)
+
+    # Mano/pinch
+    if hand_point is not None:
+        pygame.draw.circle(screen, (80, 220, 120) if pinch_state == "closed" else (220, 80, 120),
+                           to_pygame_coords(*hand_point), 10)
+
+    # HUD
+    tip = f"pinch={pinch_state}  dragging={dragging}  "
+    if pinch_val is not None:
+        tip += f"d_norm={pinch_val:.2f}  "
+    tip += f"theta={math.degrees(theta):.1f}°  omega={omega:.2f} rad/s  g_eff={g_eff/10:.2f} px/s²"
+    txt = font.render(tip, True, (235, 235, 235))
+    screen.blit(txt, (16, WIN_H - 28))
+
+    pygame.display.flip()
+    clock.tick(60)
+
+# ---------- Cleanup ----------
+cap.release()
+hands.close()
+pygame.quit()
